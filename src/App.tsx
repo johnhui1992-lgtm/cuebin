@@ -34,6 +34,7 @@ import type {
 } from './types';
 import { emptyTagSource } from './types';
 import {
+  armYoutubeListening,
   fetchYoutubeMeta,
   parseYoutubeId,
   postYoutubeCommand,
@@ -250,6 +251,18 @@ export default function App() {
   const stylePickerRef = useRef<HTMLDivElement | null>(null);
   const queueRef = useRef<Song[]>([]);
   const activeIdRef = useRef<string | null>(null);
+  /** YouTube embed host video — keep iframe mounted; swap tracks via API. */
+  const [ytHostId, setYtHostId] = useState<string | null>(null);
+  const ytReadyRef = useRef(false);
+  const ytLoadedIdRef = useRef<string | null>(null);
+  const pendingYtPlayRef = useRef<string | null>(null);
+  const setYoutubeIframeRef = useCallback((node: HTMLIFrameElement | null) => {
+    iframeRef.current = node;
+    if (!node) {
+      ytReadyRef.current = false;
+      ytLoadedIdRef.current = null;
+    }
+  }, []);
   const cloudSaveRef = useRef(createDebouncedCloudSave(setSyncStatus));
   const embedOrigin =
     typeof window !== 'undefined' ? window.location.origin : undefined;
@@ -372,7 +385,8 @@ export default function App() {
   const activeAudioSrc = active ? audioUrl(active) : null;
 
   useEffect(() => {
-    // New track → prepare playback; YouTube autoplays via embed, MP3 via audio el.
+    // MP3: effect below starts <audio>. YouTube: play is kicked from select/play
+    // handlers (user gesture) — do not flip isPlaying true on id change alone.
     if (!active) {
       setIsPlaying(false);
       return;
@@ -381,7 +395,7 @@ export default function App() {
       setIsPlaying(true);
       return;
     }
-    setIsPlaying(Boolean(active.youtubeId));
+    if (!active.youtubeId) setIsPlaying(false);
   }, [active?.id, active?.youtubeId, activeIsMp3]);
 
   useEffect(() => {
@@ -395,6 +409,7 @@ export default function App() {
     }
     // Pause YouTube when switching to MP3.
     postYoutubeCommand(iframeRef.current, 'pauseVideo');
+    pendingYtPlayRef.current = null;
     if (audio.src !== new URL(activeAudioSrc, window.location.origin).href) {
       audio.src = activeAudioSrc;
     }
@@ -428,6 +443,42 @@ export default function App() {
     navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
   }, [active, activeIsMp3, isPlaying]);
 
+  /**
+   * Start / swap a YouTube cue. Prefer calling from a click/tap so Chrome's
+   * autoplay policy treats loadVideoById/playVideo as user-gesture playback.
+   */
+  const playYoutubeId = useCallback((videoId: string) => {
+    pendingYtPlayRef.current = videoId;
+    if (!ytHostId) {
+      // First mount — iframe onLoad will arm API + playVideo.
+      setYtHostId(videoId);
+      setIsPlaying(true);
+      return;
+    }
+    const iframe = iframeRef.current;
+    if (!ytReadyRef.current || !iframe?.contentWindow) {
+      setIsPlaying(true);
+      return;
+    }
+    armYoutubeListening(iframe);
+    if (ytLoadedIdRef.current === videoId) {
+      postYoutubeCommand(iframe, 'playVideo');
+    } else {
+      postYoutubeCommand(iframe, 'loadVideoById', [videoId]);
+      ytLoadedIdRef.current = videoId;
+    }
+    setIsPlaying(true);
+  }, [ytHostId]);
+
+  const activateSong = useCallback(
+    (song: Song) => {
+      setActiveId(song.id);
+      setTagsOpen(false);
+      if (song.youtubeId) playYoutubeId(song.youtubeId);
+    },
+    [playYoutubeId],
+  );
+
   /** Playlist always loops: advance or wrap to first. */
   const advanceFromEnd = useCallback(() => {
     const q = queueRef.current;
@@ -439,14 +490,12 @@ export default function App() {
     }
     // Orphan active (e.g. filtered out) → land on first of visible queue
     if (idx < 0) {
-      setActiveId(q[0].id);
-      setTagsOpen(false);
+      activateSong(q[0]);
       return;
     }
     const next = idx < q.length - 1 ? q[idx + 1] : q[0];
-    setActiveId(next.id);
-    setTagsOpen(false);
-  }, []);
+    activateSong(next);
+  }, [activateSong]);
 
   useEffect(() => {
     function onMessage(event: MessageEvent) {
@@ -466,6 +515,11 @@ export default function App() {
         event?: string;
         info?: number | { playerState?: number };
       };
+      // Chrome blocked unmuted play — leave transport on Play for a real gesture.
+      if (payload.event === 'onAutoplayBlocked') {
+        setIsPlaying(false);
+        return;
+      }
       if (payload.event !== 'infoDelivery' && payload.event !== 'onStateChange') {
         return;
       }
@@ -553,9 +607,8 @@ export default function App() {
   useEffect(() => {
     if (!activeId || filtered.length === 0) return;
     if (filtered.some((s) => s.id === activeId)) return;
-    setActiveId(filtered[0].id);
-    setTagsOpen(false);
-  }, [filtered, activeId]);
+    activateSong(filtered[0]);
+  }, [filtered, activeId, activateSong]);
 
   useEffect(() => {
     if (shuffle && filtered.length < 2) {
@@ -569,6 +622,36 @@ export default function App() {
   queueRef.current = queue;
   activeIdRef.current = activeId;
 
+  const selectSong = useCallback(
+    (id: string) => {
+      const song = songs.find((s) => s.id === id);
+      if (song) {
+        activateSong(song);
+        return;
+      }
+      setActiveId(id);
+      setTagsOpen(false);
+    },
+    [songs, activateSong],
+  );
+
+  const onYoutubeIframeLoad = useCallback(() => {
+    const iframe = iframeRef.current;
+    armYoutubeListening(iframe);
+    ytReadyRef.current = true;
+    const pending = pendingYtPlayRef.current;
+    if (pending) {
+      if (ytLoadedIdRef.current && ytLoadedIdRef.current !== pending) {
+        postYoutubeCommand(iframe, 'loadVideoById', [pending]);
+      } else {
+        postYoutubeCommand(iframe, 'playVideo');
+      }
+      ytLoadedIdRef.current = pending;
+    } else if (ytHostId) {
+      ytLoadedIdRef.current = ytHostId;
+    }
+  }, [ytHostId]);
+
   const playActive = useCallback(() => {
     if (activeIsMp3) {
       void audioRef.current?.play().then(
@@ -577,9 +660,11 @@ export default function App() {
       );
       return;
     }
-    postYoutubeCommand(iframeRef.current, 'playVideo');
-    setIsPlaying(true);
-  }, [activeIsMp3]);
+    if (active?.youtubeId) {
+      playYoutubeId(active.youtubeId);
+      return;
+    }
+  }, [activeIsMp3, active?.youtubeId, playYoutubeId]);
 
   const pauseActive = useCallback(() => {
     if (activeIsMp3) {
@@ -587,6 +672,7 @@ export default function App() {
       setIsPlaying(false);
       return;
     }
+    pendingYtPlayRef.current = null;
     postYoutubeCommand(iframeRef.current, 'pauseVideo');
     setIsPlaying(false);
   }, [activeIsMp3]);
@@ -604,14 +690,12 @@ export default function App() {
       ? q.findIndex((s) => s.id === activeIdRef.current)
       : -1;
     if (idx < 0) {
-      setActiveId(q[q.length - 1].id);
-      setTagsOpen(false);
+      activateSong(q[q.length - 1]);
       return;
     }
     const target = idx > 0 ? q[idx - 1] : q[q.length - 1];
-    setActiveId(target.id);
-    setTagsOpen(false);
-  }, [canStep]);
+    activateSong(target);
+  }, [canStep, activateSong]);
 
   const goNext = useCallback(() => {
     if (!canStep) return;
@@ -620,14 +704,12 @@ export default function App() {
       ? q.findIndex((s) => s.id === activeIdRef.current)
       : -1;
     if (idx < 0) {
-      setActiveId(q[0].id);
-      setTagsOpen(false);
+      activateSong(q[0]);
       return;
     }
     const target = idx < q.length - 1 ? q[idx + 1] : q[0];
-    setActiveId(target.id);
-    setTagsOpen(false);
-  }, [canStep]);
+    activateSong(target);
+  }, [canStep, activateSong]);
 
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
@@ -651,15 +733,6 @@ export default function App() {
       }
       return !on;
     });
-  }
-
-  function armYoutubeListening() {
-    const iframe = iframeRef.current;
-    if (!iframe?.contentWindow) return;
-    iframe.contentWindow.postMessage(
-      JSON.stringify({ event: 'listening', id: 1 }),
-      '*',
-    );
   }
 
   async function handleAdd(e: FormEvent) {
@@ -692,6 +765,7 @@ export default function App() {
     setActiveId(id);
     selectLibraryTab('all');
     setTagsOpen(true);
+    if (youtubeId) playYoutubeId(youtubeId);
 
     if (!youtubeId) {
       setNotice('Saved — Cuebin can’t play this link yet. Only YouTube plays in-app.');
@@ -1213,16 +1287,17 @@ export default function App() {
                         className={`player-frame ${showVideo ? 'is-visible' : 'is-audio-only'}`}
                         aria-hidden={!showVideo}
                       >
-                        <iframe
-                          key={active.youtubeId}
-                          ref={iframeRef}
-                          title={`Play ${active.title}`}
-                          src={youtubeEmbedUrl(active.youtubeId, embedOrigin)}
-                          referrerPolicy="strict-origin-when-cross-origin"
-                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                          allowFullScreen
-                          onLoad={armYoutubeListening}
-                        />
+                        {ytHostId ? (
+                          <iframe
+                            ref={setYoutubeIframeRef}
+                            title={`Play ${active.title}`}
+                            src={youtubeEmbedUrl(ytHostId, embedOrigin)}
+                            referrerPolicy="strict-origin-when-cross-origin"
+                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                            allowFullScreen
+                            onLoad={onYoutubeIframeLoad}
+                          />
+                        ) : null}
                       </div>
                       <p
                         className={`stage-caption ${showVideo ? 'is-shown' : 'is-hidden'}`}
@@ -1258,20 +1333,40 @@ export default function App() {
                   </div>
                 </>
               ) : activeIsMp3 ? (
-                <div className="now-playing-slot is-open">
-                  <div className="now-playing-slot-inner">
-                    <div className="now-playing glass-inset">
-                      <span className="now-art now-art-note" aria-hidden="true">
-                        ♪
-                      </span>
-                      <div className="now-copy">
-                        <p className="now-label">Listening</p>
-                        <p className="now-title">{active.title}</p>
-                        <p className="now-hint">Background play · MP3</p>
+                <>
+                  {/* Keep YouTube iframe mounted (parked) so the next cue can
+                      loadVideoById under a click without a cold remount. */}
+                  {ytHostId ? (
+                    <div
+                      className="player-frame is-audio-only"
+                      aria-hidden="true"
+                    >
+                      <iframe
+                        ref={setYoutubeIframeRef}
+                        title="YouTube player"
+                        src={youtubeEmbedUrl(ytHostId, embedOrigin)}
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                        allowFullScreen
+                        onLoad={onYoutubeIframeLoad}
+                      />
+                    </div>
+                  ) : null}
+                  <div className="now-playing-slot is-open">
+                    <div className="now-playing-slot-inner">
+                      <div className="now-playing glass-inset">
+                        <span className="now-art now-art-note" aria-hidden="true">
+                          ♪
+                        </span>
+                        <div className="now-copy">
+                          <p className="now-label">Listening</p>
+                          <p className="now-title">{active.title}</p>
+                          <p className="now-hint">Background play · MP3</p>
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
+                </>
               ) : (
                 <div className="player-unsupported">
                   <p>Can’t play this link yet.</p>
@@ -1408,10 +1503,7 @@ export default function App() {
                     songs={filtered}
                     activeId={activeId}
                     emptyHint="Nothing in All yet."
-                    onSelect={(id) => {
-                      setActiveId(id);
-                      setTagsOpen(false);
-                    }}
+                    onSelect={selectSong}
                     onRemove={removeSong}
                   />
                 </div>
@@ -1426,10 +1518,7 @@ export default function App() {
                     songs={youtubeFiltered}
                     activeId={activeId}
                     emptyHint="No YouTube songs yet. Paste a link above."
-                    onSelect={(id) => {
-                      setActiveId(id);
-                      setTagsOpen(false);
-                    }}
+                    onSelect={selectSong}
                     onRemove={removeSong}
                   />
                 </div>
@@ -1444,10 +1533,7 @@ export default function App() {
                     songs={mp3Filtered}
                     activeId={activeId}
                     emptyHint="No MP3s yet. Upload a file you own."
-                    onSelect={(id) => {
-                      setActiveId(id);
-                      setTagsOpen(false);
-                    }}
+                    onSelect={selectSong}
                     onRemove={removeSong}
                   />
                 </div>
