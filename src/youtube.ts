@@ -37,14 +37,24 @@ function isValidId(id: string | null | undefined): id is string {
   return typeof id === 'string' && /^[\w-]{11}$/.test(id);
 }
 
+/**
+ * Build a nocookie embed URL.
+ * `autoplay` stays off in the URL — Chrome often blocks unmuted autoplay after
+ * async iframe load. Cuebin starts playback via postMessage (`loadVideoById` /
+ * `playVideo`) on the same user gesture that selected the track.
+ */
 export function youtubeEmbedUrl(id: string, origin?: string): string {
   const params = new URLSearchParams({
-    autoplay: '1',
+    autoplay: '0',
     rel: '0',
     modestbranding: '1',
     enablejsapi: '1',
+    playsinline: '1',
   });
-  if (origin) params.set('origin', origin);
+  if (origin) {
+    params.set('origin', origin);
+    params.set('widget_referrer', origin);
+  }
   return `https://www.youtube-nocookie.com/embed/${id}?${params.toString()}`;
 }
 
@@ -56,6 +66,16 @@ export function postYoutubeCommand(
 ): void {
   iframe?.contentWindow?.postMessage(
     JSON.stringify({ event: 'command', func, args }),
+    '*',
+  );
+}
+
+/** Tell the embed we are listening so infoDelivery / state events flow. */
+export function armYoutubeListening(
+  iframe: HTMLIFrameElement | null | undefined,
+): void {
+  iframe?.contentWindow?.postMessage(
+    JSON.stringify({ event: 'listening', id: 1 }),
     '*',
   );
 }
